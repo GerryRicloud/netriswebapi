@@ -21,6 +21,7 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
+	"io"
 	"io/ioutil"
 	"net/http"
 	"net/url"
@@ -118,15 +119,20 @@ func (cred *HTTPCred) loginUser(URL string, redirectCounter int) error {
 
 	req.Header.Set("Content-type", "application/json")
 
+	cred.Lock()
 	client := cred.createHTTPClient()
+	cred.Unlock()
 
 	resp, err := client.Do(req)
 	if err != nil {
 		return fmt.Errorf("{LoginUser} %s", err)
 	}
 
+	defer drainClose(resp)
+
 	if resp.StatusCode == 301 && redirectCounter > 0 {
 		location, _ := resp.Location()
+		drainClose(resp) // before following, so the redirect reuses this connection
 		return cred.loginUser(location.String(), redirectCounter-1)
 	}
 
@@ -189,15 +195,17 @@ func (cred *HTTPCred) customBodyRequest(method string, address string, data []by
 		return reply, fmt.Errorf("{CustomBodyRequest} [%s] [%s] %s", method, address, err)
 	}
 
+	defer drainClose(resp)
+
 	if resp.StatusCode == 301 && redirectCounter > 0 {
 		location, _ := resp.Location()
+		drainClose(resp) // before following, so the redirect reuses this connection
 		return cred.customBodyRequest(method, location.String(), data, redirectCounter-1, contentType)
 	}
 
 	reply.StatusCode = resp.StatusCode
 	reply.Status = resp.Status
 
-	defer resp.Body.Close()
 	reply.Data, err = ioutil.ReadAll(resp.Body)
 	if err != nil {
 		return reply, fmt.Errorf("{CustomBodyRequest} [%s] [%s] %s", method, address, err)
@@ -295,15 +303,17 @@ func (cred *HTTPCred) getRequest(address string, redirectCounter int) (reply HTT
 		return reply, fmt.Errorf("{http.get} [%s] %s", address, err)
 	}
 
+	defer drainClose(resp)
+
 	if resp.StatusCode == 301 && redirectCounter > 0 {
 		location, _ := resp.Location()
+		drainClose(resp) // before following, so the redirect reuses this connection
 		return cred.getRequest(location.String(), redirectCounter-1)
 	}
 
 	reply.StatusCode = resp.StatusCode
 	reply.Status = resp.Status
 
-	defer resp.Body.Close()
 	reply.Data, err = ioutil.ReadAll(resp.Body)
 	if err != nil {
 		return reply, fmt.Errorf("{http.get} [%s] %s", address, err)
@@ -311,13 +321,51 @@ func (cred *HTTPCred) getRequest(address string, redirectCounter int) (reply HTT
 	return reply, err
 }
 
-func (cred *HTTPCred) createHTTPClient() http.Client {
-	tr := &http.Transport{
-		TLSClientConfig: &tls.Config{InsecureSkipVerify: cred.InsecureSkipVerify},
+// Idle connections are dropped after transportIdleTimeout, below Node.js's
+// default 5 s keep-alive timeout, for a client talking to such a server
+// directly (behind a proxy, the limit that matters is the proxy's): net/http
+// retries a request on a reused connection the peer had just closed only for
+// GET, HEAD, OPTIONS and TRACE; a POST, PUT or DELETE fails instead. Requests
+// in one burst still share their connections.
+const (
+	transportIdleTimeout         = 4 * time.Second
+	transportMaxIdlePerHost      = 16
+	transportTLSHandshakeTimeout = 10 * time.Second
+)
+
+// drainClose reads what is left of a response body, at most 64 KiB, and
+// closes it: a body read to its end returns its connection to the pool for
+// reuse, a longer one closes it.
+func drainClose(resp *http.Response) {
+	io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+	resp.Body.Close()
+}
+
+// httpTransport returns the transport shared by this cred's requests. The
+// caller holds the cred's lock.
+func (cred *HTTPCred) httpTransport(insecure bool) *http.Transport {
+	if cred.transport != nil && cred.transportInsecure == insecure {
+		return cred.transport
 	}
+	if cred.transport != nil {
+		cred.transport.CloseIdleConnections()
+	}
+	cred.transport = &http.Transport{
+		TLSClientConfig:     &tls.Config{InsecureSkipVerify: insecure},
+		TLSHandshakeTimeout: transportTLSHandshakeTimeout,
+		IdleConnTimeout:     transportIdleTimeout,
+		MaxIdleConnsPerHost: transportMaxIdlePerHost,
+	}
+	cred.transportInsecure = insecure
+	return cred.transport
+}
+
+// createHTTPClient returns a client on the shared transport. The caller holds
+// the cred's lock (it reads InsecureSkipVerify, Timeout and the transport).
+func (cred *HTTPCred) createHTTPClient() http.Client {
 	return http.Client{
 		Timeout:   time.Duration(time.Duration(cred.Timeout) * time.Second),
-		Transport: tr,
+		Transport: cred.httpTransport(cred.InsecureSkipVerify),
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
