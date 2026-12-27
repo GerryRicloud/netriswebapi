@@ -34,6 +34,12 @@ type HTTPCred struct {
 	Timeout            int
 	InsecureSkipVerify bool
 	RedirectCount      int
+
+	// One transport for every request, so connections are reused instead of
+	// opening a new TCP and TLS connection per call; guarded by the Mutex
+	// above, rebuilt when InsecureSkipVerify changes.
+	transport         *http.Transport
+	transportInsecure bool
 }
 
 // HTTPReply represents the structure of the response which has come from Netris API
